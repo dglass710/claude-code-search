@@ -37,31 +37,92 @@ class SessionResult:
     matches: list[Match] = field(default_factory=list)
 
 
-def extract_text(entry: dict) -> tuple[str, str] | None:
-    """Extract (role, searchable_text) from a session entry, or None."""
+def encode_cwd(cwd: str) -> str:
+    """Encode a path the way Claude Code names project directories."""
+    return re.sub(r"[^a-zA-Z0-9]", "-", cwd)
+
+
+def format_tool_call(name: str, input_data: dict) -> str:
+    """Format a tool call as searchable text: [Name] key: value | key: value"""
+    parts: list[str] = []
+    for key, value in input_data.items():
+        s = str(value)
+        if len(s) > 500:
+            s = s[:500] + "..."
+        parts.append(f"{key}: {s}")
+    text = f"[{name}] {' | '.join(parts)}" if parts else f"[{name}]"
+    return text[:2000]
+
+
+def extract_texts(
+    entry: dict,
+    include_tools: bool = False,
+    include_thinking: bool = False,
+) -> list[tuple[str, str]]:
+    """Extract searchable (role, text) pairs from a session entry.
+
+    Roles: "user", "assistant", "tool_call", "tool_output", "thinking"
+    """
     entry_type = entry.get("type")
     if entry_type not in ("user", "assistant"):
-        return None
+        return []
 
     content = entry.get("message", {}).get("content")
     if content is None:
-        return None
+        return []
 
-    role = "user" if entry_type == "user" else "assistant"
+    results: list[tuple[str, str]] = []
 
-    if isinstance(content, str):
-        return (role, content) if content.strip() else None
+    if entry_type == "user":
+        if isinstance(content, str):
+            if content.strip():
+                results.append(("user", content))
+        elif isinstance(content, list):
+            texts: list[str] = []
+            for item in content:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("type") == "text":
+                    t = item.get("text", "")
+                    if t.strip():
+                        texts.append(t)
+                elif item.get("type") == "tool_result" and include_tools:
+                    c = item.get("content", "")
+                    if isinstance(c, str) and c.strip():
+                        results.append(("tool_output", c))
+                    elif isinstance(c, list):
+                        for sub in c:
+                            if isinstance(sub, dict) and sub.get("type") == "text":
+                                t = sub.get("text", "")
+                                if t.strip():
+                                    results.append(("tool_output", t))
+            if texts:
+                results.insert(0, ("user", "\n".join(texts)))
 
-    if isinstance(content, list):
-        texts: list[str] = []
-        for item in content:
-            if isinstance(item, dict) and item.get("type") == "text":
-                t = item.get("text", "")
-                if t.strip():
-                    texts.append(t)
-        return (role, "\n".join(texts)) if texts else None
+    elif entry_type == "assistant":
+        if isinstance(content, list):
+            texts = []
+            for item in content:
+                if not isinstance(item, dict):
+                    continue
+                item_type = item.get("type")
+                if item_type == "text":
+                    t = item.get("text", "")
+                    if t.strip():
+                        texts.append(t)
+                elif item_type == "tool_use" and include_tools:
+                    results.append((
+                        "tool_call",
+                        format_tool_call(item.get("name", "?"), item.get("input", {})),
+                    ))
+                elif item_type == "thinking" and include_thinking:
+                    t = item.get("thinking", "")
+                    if t.strip():
+                        results.append(("thinking", t))
+            if texts:
+                results.insert(0, ("assistant", "\n".join(texts)))
 
-    return None
+    return results
 
 
 def make_snippet(text: str, match_start: int, match_end: int, context: int) -> str:
@@ -113,6 +174,8 @@ def search_session_file(
     until: date | None,
     context_chars: int,
     max_snippets: int,
+    include_tools: bool = False,
+    include_thinking: bool = False,
 ) -> SessionResult | None:
     """Search a single session JSONL file. Returns None if no matches."""
     session_id: str | None = None
@@ -145,17 +208,7 @@ def search_session_file(
                     if project_filter and project_filter.lower() not in cwd.lower():
                         return None
 
-                # Extract searchable text
-                result = extract_text(entry)
-                if result is None:
-                    continue
-                role, text = result
-
-                # Role filter
-                if role_filter != "both" and role != role_filter:
-                    continue
-
-                # Date filter
+                # Date filter (once per entry, before text extraction)
                 ts_str = entry.get("timestamp", "")
                 if since or until:
                     ts = parse_iso_timestamp(ts_str)
@@ -166,15 +219,22 @@ def search_session_file(
                         if until and ts_date > until:
                             continue
 
-                # Match
-                m = pattern.search(text)
-                if m:
-                    match_count += 1
-                    if first_timestamp is None:
-                        first_timestamp = ts_str
-                    if len(matches) < max_snippets:
-                        snippet = make_snippet(text, m.start(), m.end(), context_chars)
-                        matches.append(Match(timestamp=ts_str, role=role, snippet=snippet))
+                # Extract and search all content from this entry
+                for role, text in extract_texts(entry, include_tools, include_thinking):
+                    # Role filter applies to text messages only;
+                    # tool_call/tool_output/thinking are gated by their include flags
+                    if role in ("user", "assistant"):
+                        if role_filter != "both" and role != role_filter:
+                            continue
+
+                    m = pattern.search(text)
+                    if m:
+                        match_count += 1
+                        if first_timestamp is None:
+                            first_timestamp = ts_str
+                        if len(matches) < max_snippets:
+                            snippet = make_snippet(text, m.start(), m.end(), context_chars)
+                            matches.append(Match(timestamp=ts_str, role=role, snippet=snippet))
     except (OSError, UnicodeDecodeError):
         return None
 
@@ -202,6 +262,17 @@ def find_session_files() -> list[Path]:
             if f.is_file():
                 files.append(f)
     return files
+
+
+def find_project_session_files(cwd: str) -> list[Path]:
+    """Find session files for a specific project by exact cwd path."""
+    if not PROJECTS_DIR.exists():
+        return []
+    encoded = encode_cwd(cwd)
+    project_dir = PROJECTS_DIR / encoded
+    if not project_dir.is_dir():
+        return []
+    return [f for f in project_dir.glob("*.jsonl") if f.is_file()]
 
 
 def format_results(
@@ -308,6 +379,16 @@ examples:
         default=20,
         help="Max sessions to display (default: 20)",
     )
+    parser.add_argument(
+        "--include-tools",
+        action="store_true",
+        help="Also search tool calls (names + inputs) and their outputs",
+    )
+    parser.add_argument(
+        "--include-thinking",
+        action="store_true",
+        help="Also search Claude's thinking blocks",
+    )
 
     args = parser.parse_args()
 
@@ -337,6 +418,8 @@ examples:
             until=args.until,
             context_chars=args.context,
             max_snippets=3,
+            include_tools=args.include_tools,
+            include_thinking=args.include_thinking,
         )
         if result:
             results.append(result)
