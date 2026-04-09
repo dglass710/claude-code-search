@@ -1,8 +1,18 @@
 # Claude Code Search
 
-Search your [Claude Code](https://docs.anthropic.com/en/docs/claude-code) conversation history across all projects. Find past sessions by keyword, topic, date, or project, then jump straight back in with `claude -r`.
+A search primitive for agents, not a search engine for humans.
 
-Works as a **standalone CLI** or as a **global MCP server** that gives every Claude Code session the ability to recall past conversations.
+Search your [Claude Code](https://docs.anthropic.com/en/docs/claude-code) conversation history across all projects. Returns snippets, session IDs, and ready-to-run resume commands. Works as a **standalone CLI** or as a **global MCP server** that gives every Claude Code session the ability to recall past conversations.
+
+## Why a primitive, not a product
+
+Claude Code's built-in `--resume` shows roughly 20 recent sessions with truncated titles. No content search. No way to find that session from last week where you discussed the database migration. This pain point has spawned 35+ tools across GitHub, npm, PyPI, and the MCP ecosystem.
+
+Those tools ship impressive feature lists: terminal UIs with vim-style navigation, fuzzy matching, SQLite FTS5 indexes, BM25 and TF-IDF ranking, vector embeddings via local MiniLM models, semantic search, AI-generated session summaries, desktop GUIs, background indexing daemons, web dashboards, and conversation analytics. Every one of those features solves a real problem — for a human reader. TUIs exist so a person can scan results quickly. Fuzzy matching exists because people misremember phrases. Ranking algorithms exist because a person won't read past the fifth hit. Semantic search exists because a person can't always think of the exact keyword. Pre-built summaries exist because reading raw transcripts is slow.
+
+None of that applies when an LLM is the one running the search and reading the output. The model already does fuzzy reasoning, semantic understanding, and relevance ranking natively, in the same call where it interprets the user's natural-language request. You ask "which session was that thing about the OCI ARM setup," it issues a couple of keyword searches, sees that one session has 34 hits on relevant terms while two others have one stray mention each, and tells you with high confidence which session it is and hands you the resume command. No ranking algorithm needed. No embedding index needed. No fuzzy matcher needed. The model *is* the ranking algorithm, and a better one than anything you could hand-code, because it understands what you actually meant.
+
+This is the Unix philosophy applied to LLM tooling. A small, sharp primitive that does one thing well, composed by something smarter. The competing tools are closed mini-applications that bundle the search engine, the UI, and the ranking logic into one system designed for a human end-user. This tool is a primitive, and the model is the application. That architecture gets better for free as models improve — no update needed, because the intelligence lives in the consumer of the tool, not the tool itself. Features that competitors ship as code, this tool gets for free as emergent model capability: semantic search, cross-session threading, structured digests, follow-up disambiguation.
 
 ## What it searches
 
@@ -12,13 +22,11 @@ Claude Code stores full conversation transcripts as JSONL files under `~/.claude
 - **Tool calls** — tool names, inputs (shell commands, file paths), and outputs (`--include-tools`)
 - **Thinking blocks** — Claude's internal reasoning (`--include-thinking`)
 
-## Requirements
+Each result returns the role, match count, context snippet, session ID, and a copy-paste resume command — raw signal for the model (or you) to reason over.
 
-- Python 3.10+
-- No external dependencies for the CLI (`search.py` uses stdlib only)
-- The MCP server requires the [`mcp`](https://pypi.org/project/mcp/) package (`pip install mcp`)
+## Zero install
 
-## Installation
+Two Python files. Standard library only for the CLI. No index to build, no daemon to run, no embedding model to download, no compiler toolchain, no Node runtime.
 
 Clone the repo:
 
@@ -27,7 +35,7 @@ git clone https://github.com/dglass710/claude-code-search.git
 cd claude-code-search
 ```
 
-### CLI only
+### CLI
 
 No install needed. Run directly:
 
@@ -37,29 +45,29 @@ python search.py "your search term"
 
 ### MCP server (global, all projects)
 
-1. Install the MCP dependency:
+The MCP server requires one dependency:
 
-   ```bash
-   pip install mcp
-   ```
+```bash
+pip install mcp
+```
 
-2. Add the server to your `~/.claude.json` (the user-level Claude Code config). If the file already exists, add the `claude-code-search` entry inside the existing `mcpServers` object:
+Add the server to your `~/.claude.json` (the user-level Claude Code config). If the file already exists, add the `claude-code-search` entry inside the existing `mcpServers` object:
 
-   ```json
-   {
-     "mcpServers": {
-       "claude-code-search": {
-         "type": "stdio",
-         "command": "python",
-         "args": ["/absolute/path/to/claude-code-search/mcp_server.py"]
-       }
-     }
-   }
-   ```
+```json
+{
+  "mcpServers": {
+    "claude-code-search": {
+      "type": "stdio",
+      "command": "python",
+      "args": ["/absolute/path/to/claude-code-search/mcp_server.py"]
+    }
+  }
+}
+```
 
-   Replace `/absolute/path/to/` with the actual path where you cloned the repo.
+Replace `/absolute/path/to/` with the actual path where you cloned the repo.
 
-3. Restart Claude Code. The `search_conversations` tool will be available in every project.
+Restart Claude Code. The `search_conversations` tool will be available in every project.
 
 ## CLI usage
 
@@ -104,7 +112,7 @@ Each result includes a copy-paste-ready resume command.
 
 ## MCP server usage
 
-Once configured, Claude Code agents can call `search_conversations` directly. The server scopes searches to the current project by default — pass `*` as the project to search everything.
+Once configured, Claude Code agents can call `search_conversations` directly. The server auto-scopes searches to the current project by default — pass `*` as the project to search everything.
 
 The agent sees these parameters:
 
@@ -127,6 +135,10 @@ The agent sees these parameters:
 Claude Code stores conversations in `~/.claude/projects/<encoded-cwd>/<session-id>.jsonl`. Each JSONL file is a full session transcript with user messages, assistant responses, tool calls, and thinking blocks.
 
 This tool scans those files line by line (no index, no database) and extracts searchable text from each entry. The encoded directory names are lossy, so the actual working directory is always read from inside the JSONL entries.
+
+## Not for everyone
+
+This is a deliberately minimal, opinionated tool. If you want a terminal UI to browse sessions yourself, a desktop app with analytics dashboards, or a pre-built semantic search engine, other tools exist for that and some of them are excellent. This is for people who want the agent as the interface and need a clean primitive underneath.
 
 ## Running tests
 
